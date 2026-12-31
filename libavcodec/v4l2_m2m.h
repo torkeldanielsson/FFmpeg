@@ -30,6 +30,7 @@
 #include <linux/videodev2.h>
 
 #include "libavcodec/avcodec.h"
+#include "libavutil/fifo.h"
 #include "v4l2_context.h"
 
 #define container_of(ptr, type, member) ({ \
@@ -63,6 +64,12 @@ typedef struct V4L2m2mContext {
 
     /* Reference to a frame. Only used during encoding */
     AVFrame *frame;
+
+    /* Encoding with B-frames: timestamps of the frames sent, in display order,
+     * and how many frames were sent and packets received */
+    AVFifo *sent_pts;
+    int64_t frames_sent, packets_received;
+    int64_t first_pts, dts_shift;
 
     /* Reference to self; only valid while codec is active. */
     struct V4L2m2mContext *self_ref;

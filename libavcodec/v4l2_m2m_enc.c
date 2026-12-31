@@ -166,19 +166,34 @@ static inline int v4l2_mpeg4_profile_from_ff(int p)
     return AVERROR(ENOENT);
 }
 
-static int v4l2_check_b_frame_support(V4L2m2mContext *s)
+static int v4l2_prepare_b_frames(V4L2m2mContext *s)
 {
-    if (s->avctx->max_b_frames)
-        av_log(s->avctx, AV_LOG_WARNING, "Encoder does not support b-frames yet\n");
+    AVCodecContext *avctx = s->avctx;
+    int wanted = avctx->max_b_frames;
 
-    v4l2_set_ext_ctrl(s, MPEG_CID(B_FRAMES), 0, "number of B-frames", 0);
-    v4l2_get_ext_ctrl(s, MPEG_CID(B_FRAMES), &s->avctx->max_b_frames, "number of B-frames", 0);
-    if (s->avctx->max_b_frames == 0)
+    if (wanted > 0 && avctx->codec_id != AV_CODEC_ID_H264 &&
+        avctx->codec_id != AV_CODEC_ID_HEVC) {
+        av_log(avctx, AV_LOG_WARNING, "B-frames are only supported for H.264 and HEVC\n");
+        wanted = 0;
+    }
+
+    /* the driver rounds to a number that the hardware can do */
+    avctx->max_b_frames = 0;
+    v4l2_set_ext_ctrl(s, MPEG_CID(B_FRAMES), FFMAX(wanted, 0), "number of B-frames", wanted > 0);
+    v4l2_get_ext_ctrl(s, MPEG_CID(B_FRAMES), &avctx->max_b_frames, "number of B-frames", 0);
+    if (avctx->max_b_frames != FFMAX(wanted, 0))
+        av_log(avctx, wanted > 0 ? AV_LOG_WARNING : AV_LOG_VERBOSE,
+               "The encoder uses %d B-frames\n", avctx->max_b_frames);
+    if (avctx->max_b_frames <= 0) {
+        avctx->max_b_frames = 0;
         return 0;
+    }
 
-    avpriv_report_missing_feature(s->avctx, "DTS/PTS calculation for V4L2 encoding");
+    /* enough for a pyramid, in which every level is decoded before the next */
+    avctx->has_b_frames = av_log2(avctx->max_b_frames) + 1;
+    s->sent_pts = av_fifo_alloc2(32, sizeof(int64_t), AV_FIFO_FLAG_AUTO_GROW);
 
-    return AVERROR_PATCHWELCOME;
+    return s->sent_pts ? 0 : AVERROR(ENOMEM);
 }
 
 #ifndef V4L2_CID_MPEG_VIDEO_PRORES_PROFILE
@@ -259,7 +274,7 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
 
     v4l2_subscribe_eos_event(s);
 
-    ret = v4l2_check_b_frame_support(s);
+    ret = v4l2_prepare_b_frames(s);
     if (ret)
         return ret;
 
@@ -373,13 +388,50 @@ static int v4l2_send_frame(AVCodecContext *avctx, const AVFrame *frame)
 {
     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
     V4L2Context *const output = &s->output;
+    int ret;
 
 #ifdef V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME
     if (frame && frame->pict_type == AV_PICTURE_TYPE_I)
         v4l2_set_ext_ctrl(s, MPEG_CID(FORCE_KEY_FRAME), 0, "force key frame", 1);
 #endif
 
-    return ff_v4l2_context_enqueue_frame(output, frame);
+    ret = ff_v4l2_context_enqueue_frame(output, frame);
+    if (ret < 0 || !frame || !s->sent_pts)
+        return ret;
+
+    if (!s->frames_sent)
+        s->first_pts = frame->pts;
+    if (s->frames_sent++ <= avctx->has_b_frames)
+        s->dts_shift = frame->pts - s->first_pts;
+
+    return av_fifo_write(s->sent_pts, &frame->pts, 1);
+}
+
+/*
+ * The encoder returns packets in decoding order. The decoding time of the
+ * n-th packet is the display time of the frame has_b_frames before the n-th;
+ * the first packets have none and continue the row backwards.
+ */
+static int v4l2_set_dts(AVCodecContext *avctx, V4L2m2mContext *s, AVPacket *pkt)
+{
+    int64_t dts;
+    int ret;
+
+    if (s->packets_received < avctx->has_b_frames) {
+        ret = av_fifo_peek(s->sent_pts, &dts, 1, s->packets_received);
+        dts -= s->dts_shift;
+    } else {
+        ret = av_fifo_read(s->sent_pts, &dts, 1);
+    }
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "The driver returned more packets than frames\n");
+        return AVERROR_EXTERNAL;
+    }
+    s->packets_received++;
+    /* V4L2 timestamps have microseconds, so pts may have been rounded */
+    pkt->dts = FFMIN(dts, pkt->pts);
+
+    return 0;
 }
 
 static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
@@ -429,8 +481,22 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
         }
     }
 
+    /*
+     * The encoder keeps frames until the one after the B-frames arrives, so
+     * don't wait for a packet before it must have one. The first decoding
+     * times also need the display times of the first frames.
+     */
+    if (s->sent_pts && !s->draining &&
+        (s->frames_sent <= avctx->has_b_frames ||
+         s->frames_sent - s->packets_received <= avctx->max_b_frames))
+        return AVERROR(EAGAIN);
+
 dequeue:
-    return ff_v4l2_context_dequeue_packet(capture, avpkt);
+    ret = ff_v4l2_context_dequeue_packet(capture, avpkt);
+    if (ret < 0 || !s->sent_pts)
+        return ret;
+
+    return v4l2_set_dts(avctx, s, avpkt);
 }
 
 static av_cold int v4l2_encode_init(AVCodecContext *avctx)
