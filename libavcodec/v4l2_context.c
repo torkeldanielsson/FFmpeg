@@ -409,6 +409,12 @@ dequeue:
 #endif
         }
 
+        if (V4L2_TYPE_IS_OUTPUT(ctx->type) && (buf.flags & V4L2_BUF_FLAG_ERROR) &&
+            ctx->av_codec_id == AV_CODEC_ID_MJPEG) {
+            av_log(logger(ctx), AV_LOG_ERROR, "the driver could not decode an image\n");
+            ctx_to_m2mctx(ctx)->refused++;
+        }
+
         avbuf = &ctx->buffers[buf.index];
         avbuf->status = V4L2BUF_AVAILABLE;
         avbuf->buf = buf;
@@ -464,13 +470,11 @@ static int v4l2_release_buffers(V4L2Context* ctx)
     return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
 }
 
-static inline int v4l2_try_raw_format(V4L2Context* ctx, enum AVPixelFormat pixfmt)
+static inline int v4l2_try_raw_format(V4L2Context* ctx, uint32_t v4l2_fmt)
 {
     struct v4l2_format *fmt = &ctx->format;
-    uint32_t v4l2_fmt;
     int ret;
 
-    v4l2_fmt = ff_v4l2_format_avfmt_to_v4l2(pixfmt);
     if (!v4l2_fmt)
         return AVERROR(EINVAL);
 
@@ -483,6 +487,11 @@ static inline int v4l2_try_raw_format(V4L2Context* ctx, enum AVPixelFormat pixfm
 
     ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_TRY_FMT, fmt);
     if (ret)
+        return AVERROR(EINVAL);
+
+    /* TRY_FMT replaces a pixel format the driver cannot produce right now. */
+    if ((V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ? fmt->fmt.pix_mp.pixelformat :
+                                              fmt->fmt.pix.pixelformat) != v4l2_fmt)
         return AVERROR(EINVAL);
 
     return 0;
@@ -498,9 +507,21 @@ static int v4l2_get_raw_format(V4L2Context* ctx, enum AVPixelFormat *p)
     fdesc.type = ctx->type;
 
     if (pixfmt != AV_PIX_FMT_NONE) {
-        ret = v4l2_try_raw_format(ctx, pixfmt);
+        ret = v4l2_try_raw_format(ctx, ff_v4l2_format_avfmt_to_v4l2(pixfmt));
         if (!ret)
             return 0;
+
+        /*
+         * Several V4L2 formats carry the same AVPixelFormat (NV16 and NV16M,
+         * for example): try every one the driver lists before giving up on
+         * the requested pixel format.
+         */
+        for (; !ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_ENUM_FMT, &fdesc); fdesc.index++) {
+            if (ff_v4l2_format_v4l2_to_avfmt(fdesc.pixelformat, AV_CODEC_ID_RAWVIDEO) == pixfmt &&
+                !v4l2_try_raw_format(ctx, fdesc.pixelformat))
+                return 0;
+        }
+        fdesc.index = 0;
     }
 
     for (;;) {
@@ -509,8 +530,8 @@ static int v4l2_get_raw_format(V4L2Context* ctx, enum AVPixelFormat *p)
             return AVERROR(EINVAL);
 
         pixfmt = ff_v4l2_format_v4l2_to_avfmt(fdesc.pixelformat, AV_CODEC_ID_RAWVIDEO);
-        ret = v4l2_try_raw_format(ctx, pixfmt);
-        if (ret){
+        if (pixfmt == AV_PIX_FMT_NONE ||
+            v4l2_try_raw_format(ctx, fdesc.pixelformat)) {
             fdesc.index++;
             continue;
         }
@@ -546,10 +567,14 @@ static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
         if (fdesc.pixelformat == v4l2_fmt)
             break;
 
+        /* Drivers name one JPEG image per buffer either MJPEG or JPEG. */
+        if (ctx->av_codec_id == AV_CODEC_ID_MJPEG && fdesc.pixelformat == V4L2_PIX_FMT_JPEG)
+            break;
+
         fdesc.index++;
     }
 
-    *p = v4l2_fmt;
+    *p = fdesc.pixelformat;
 
     return 0;
 }
@@ -635,8 +660,12 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
      */
     avbuf = v4l2_dequeue_v4l2buf(ctx, timeout);
     if (!avbuf) {
-        if (ctx->done)
+        if (ctx->done) {
+            /* collect the last packets, some may have been refused */
+            while (v4l2_dequeue_v4l2buf(&ctx_to_m2mctx(ctx)->output, 0))
+                ;
             return AVERROR_EOF;
+        }
 
         return AVERROR(EAGAIN);
     }

@@ -56,7 +56,7 @@ static inline void v4l2_set_ext_ctrl(V4L2m2mContext *s, unsigned int id, signed 
     struct v4l2_ext_control ctrl = { 0 };
 
     /* set ctrls */
-    ctrls.ctrl_class = V4L2_CTRL_CLASS_MPEG;
+    ctrls.ctrl_class = V4L2_CTRL_ID2CLASS(id);
     ctrls.controls = &ctrl;
     ctrls.count = 1;
 
@@ -124,6 +124,27 @@ static inline unsigned int v4l2_h264_profile_from_ff(int p)
     return AVERROR(ENOENT);
 }
 
+#ifdef V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
+static inline int v4l2_hevc_profile_from_ff(int p)
+{
+    static const struct hevc_profile {
+        unsigned int ffmpeg_val;
+        unsigned int v4l2_val;
+    } profile[] = {
+        { AV_PROFILE_HEVC_MAIN,               MPEG_VIDEO(HEVC_PROFILE_MAIN) },
+        { AV_PROFILE_HEVC_MAIN_10,            MPEG_VIDEO(HEVC_PROFILE_MAIN_10) },
+        { AV_PROFILE_HEVC_MAIN_STILL_PICTURE, MPEG_VIDEO(HEVC_PROFILE_MAIN_STILL_PICTURE) },
+    };
+    int i;
+
+    for (i = 0; i < FF_ARRAY_ELEMS(profile); i++) {
+        if (profile[i].ffmpeg_val == p)
+            return profile[i].v4l2_val;
+    }
+    return AVERROR(ENOENT);
+}
+#endif
+
 static inline int v4l2_mpeg4_profile_from_ff(int p)
 {
     static const struct mpeg4_profile {
@@ -160,6 +181,51 @@ static int v4l2_check_b_frame_support(V4L2m2mContext *s)
     return AVERROR_PATCHWELCOME;
 }
 
+#ifndef V4L2_CID_MPEG_VIDEO_PRORES_PROFILE
+#define V4L2_CID_MPEG_VIDEO_PRORES_PROFILE (V4L2_CID_CODEC_BASE + 658)
+#endif
+
+/* The V4L2 ProRes profile menu uses the same order as AV_PROFILE_PRORES_*. */
+static const struct {
+    int profile;
+    uint32_t tag;
+} v4l2_prores_profiles[] = {
+    { AV_PROFILE_PRORES_PROXY,    MKTAG('a', 'p', 'c', 'o') },
+    { AV_PROFILE_PRORES_LT,       MKTAG('a', 'p', 'c', 's') },
+    { AV_PROFILE_PRORES_STANDARD, MKTAG('a', 'p', 'c', 'n') },
+    { AV_PROFILE_PRORES_HQ,       MKTAG('a', 'p', 'c', 'h') },
+    { AV_PROFILE_PRORES_4444,     MKTAG('a', 'p', '4', 'h') },
+    { AV_PROFILE_PRORES_XQ,       MKTAG('a', 'p', '4', 'x') },
+};
+
+/*
+ * ProRes is intra-only and its rate follows the profile, so there is no
+ * bit rate, GOP or quantiser range to program: set the profile, then report
+ * the one the driver settled on (it keeps the profile consistent with the
+ * raw format's chroma) so muxers write the matching sample entry.
+ */
+static int v4l2_prepare_prores_encoder(V4L2m2mContext *s)
+{
+    AVCodecContext *avctx = s->avctx;
+    int profile, i;
+
+    if (avctx->profile != AV_PROFILE_UNKNOWN)
+        v4l2_set_ext_ctrl(s, MPEG_CID(PRORES_PROFILE), avctx->profile, "prores profile", 1);
+    if (v4l2_get_ext_ctrl(s, MPEG_CID(PRORES_PROFILE), &profile, "prores profile", 1))
+        return AVERROR(EINVAL);
+
+    for (i = 0; i < FF_ARRAY_ELEMS(v4l2_prores_profiles); i++) {
+        if (v4l2_prores_profiles[i].profile == profile) {
+            avctx->profile   = profile;
+            avctx->codec_tag = v4l2_prores_profiles[i].tag;
+            return 0;
+        }
+    }
+
+    av_log(avctx, AV_LOG_ERROR, "driver reports unknown prores profile %d\n", profile);
+    return AVERROR(EINVAL);
+}
+
 static inline void v4l2_subscribe_eos_event(V4L2m2mContext *s)
 {
     struct v4l2_event_subscription sub;
@@ -180,6 +246,17 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
     /**
      * requirements
      */
+    /*
+     * JPEG has no frame types and no rate control, only a quality of 1 to 100.
+     * The buffer marked last ends the stream, as in the decoder.
+     */
+    if (avctx->codec_id == AV_CODEC_ID_MJPEG) {
+        if (avctx->global_quality > 0)
+            v4l2_set_ext_ctrl(s, V4L2_CID_JPEG_COMPRESSION_QUALITY,
+                              FFMIN(avctx->global_quality, 100), "compression quality", 1);
+        return 0;
+    }
+
     v4l2_subscribe_eos_event(s);
 
     ret = v4l2_check_b_frame_support(s);
@@ -191,6 +268,9 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
      */
     if (avctx->framerate.num || avctx->framerate.den)
         v4l2_set_timeperframe(s, avctx->framerate.den, avctx->framerate.num);
+
+    if (avctx->codec_id == AV_CODEC_ID_PRORES)
+        return v4l2_prepare_prores_encoder(s);
 
     /* set ext ctrls */
     v4l2_set_ext_ctrl(s, MPEG_CID(HEADER_MODE), MPEG_VIDEO(HEADER_MODE_SEPARATE), "header mode", 0);
@@ -218,6 +298,24 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
         qmin = 0;
         qmax = 51;
         break;
+#ifdef V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
+    case AV_CODEC_ID_HEVC:
+        if (avctx->profile != AV_PROFILE_UNKNOWN) {
+            val = v4l2_hevc_profile_from_ff(avctx->profile);
+            if (val < 0)
+                av_log(avctx, AV_LOG_WARNING, "hevc profile not found\n");
+            else
+                v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_PROFILE), val, "hevc profile", 1);
+        } else if (avctx->pix_fmt == AV_PIX_FMT_P010LE) {
+            v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_PROFILE),
+                              MPEG_VIDEO(HEVC_PROFILE_MAIN_10), "hevc profile", 0);
+        }
+        qmin_cid = MPEG_CID(HEVC_MIN_QP);
+        qmax_cid = MPEG_CID(HEVC_MAX_QP);
+        qmin = 0;
+        qmax = 51;
+        break;
+#endif
     case AV_CODEC_ID_MPEG4:
         if (avctx->profile != AV_PROFILE_UNKNOWN) {
             val = v4l2_mpeg4_profile_from_ff(avctx->profile);
@@ -300,8 +398,12 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
         if (ret < 0 && ret != AVERROR_EOF)
             return ret;
 
-        if (ret == AVERROR_EOF)
+        if (ret == AVERROR_EOF) {
+            /* A drain requires an output queue that has started. */
+            if (!output->streamon)
+                return AVERROR_EOF;
             frame = NULL;
+        }
     }
 
     ret = v4l2_send_frame(avctx, frame);
@@ -405,6 +507,25 @@ static const AVOption options[] = {
     { NULL },
 };
 
+static const AVOption hevc_options[] = {
+    V4L_M2M_CAPTURE_OPTS,
+    FF_AVCTX_PROFILE_OPTION("main",             NULL, VIDEO, AV_PROFILE_HEVC_MAIN)
+    FF_AVCTX_PROFILE_OPTION("main10",           NULL, VIDEO, AV_PROFILE_HEVC_MAIN_10)
+    FF_AVCTX_PROFILE_OPTION("mainstillpicture", NULL, VIDEO, AV_PROFILE_HEVC_MAIN_STILL_PICTURE)
+    { NULL },
+};
+
+static const AVOption prores_options[] = {
+    V4L_M2M_CAPTURE_OPTS,
+    FF_AVCTX_PROFILE_OPTION("proxy",    NULL, VIDEO, AV_PROFILE_PRORES_PROXY)
+    FF_AVCTX_PROFILE_OPTION("lt",       NULL, VIDEO, AV_PROFILE_PRORES_LT)
+    FF_AVCTX_PROFILE_OPTION("standard", NULL, VIDEO, AV_PROFILE_PRORES_STANDARD)
+    FF_AVCTX_PROFILE_OPTION("hq",       NULL, VIDEO, AV_PROFILE_PRORES_HQ)
+    FF_AVCTX_PROFILE_OPTION("4444",     NULL, VIDEO, AV_PROFILE_PRORES_4444)
+    FF_AVCTX_PROFILE_OPTION("4444xq",   NULL, VIDEO, AV_PROFILE_PRORES_XQ)
+    { NULL },
+};
+
 static const FFCodecDefault v4l2_m2m_defaults[] = {
     { "qmin", "-1" },
     { "qmax", "-1" },
@@ -433,7 +554,9 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
         .close          = v4l2_encode_close, \
         .defaults       = v4l2_m2m_defaults, \
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY, \
-        .color_ranges   = AVCOL_RANGE_MPEG, \
+        .color_ranges   = (CODEC) == AV_CODEC_ID_MJPEG ? AVCOL_RANGE_JPEG : \
+                          (CODEC) == AV_CODEC_ID_HEVC ? AVCOL_RANGE_MPEG | AVCOL_RANGE_JPEG : \
+                          AVCOL_RANGE_MPEG, \
         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
                           FF_CODEC_CAP_INIT_CLEANUP, \
         .p.wrapper_name = "v4l2m2m", \
@@ -442,5 +565,7 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
 M2MENC(mpeg4,"MPEG4", mpeg4_options, AV_CODEC_ID_MPEG4);
 M2MENC(h263, "H.263", options,       AV_CODEC_ID_H263);
 M2MENC(h264, "H.264", options,       AV_CODEC_ID_H264);
-M2MENC(hevc, "HEVC",  options,       AV_CODEC_ID_HEVC);
+M2MENC(hevc, "HEVC",  hevc_options,  AV_CODEC_ID_HEVC);
 M2MENC(vp8,  "VP8",   options,       AV_CODEC_ID_VP8);
+M2MENC(mjpeg, "MJPEG", options,      AV_CODEC_ID_MJPEG);
+M2MENC(prores, "ProRes", prores_options, AV_CODEC_ID_PRORES);

@@ -23,6 +23,7 @@
 
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
+#include "libavutil/intreadwrite.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
@@ -81,6 +82,13 @@ static int v4l2_try_start(AVCodecContext *avctx)
             capture->height = selection.r.height;
             capture->width  = selection.r.width;
         }
+    } else if (avctx->codec_id == AV_CODEC_ID_MJPEG) {
+        /* The image size is in the packet: ask for it, not for the padded size. */
+        selection.target = V4L2_SEL_TGT_COMPOSE;
+        if (!ioctl(s->fd, VIDIOC_G_SELECTION, &selection)) {
+            capture->height = selection.r.height;
+            capture->width  = selection.r.width;
+        }
     }
 
     /* 4. init the capture context now that we have the capture format */
@@ -123,6 +131,13 @@ static int v4l2_prepare_decoder(V4L2m2mContext *s)
         }
     }
 
+    /*
+     * JPEG drivers mark the last buffer. The event can arrive just before it,
+     * and would then end the stream one image early.
+     */
+    if (s->avctx->codec_id == AV_CODEC_ID_MJPEG)
+        return 0;
+
     memset(&sub, 0, sizeof(sub));
     sub.type = V4L2_EVENT_EOS;
     ret = ioctl(s->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
@@ -133,12 +148,109 @@ static int v4l2_prepare_decoder(V4L2m2mContext *s)
     return 0;
 }
 
+/* Wait for a frame; before the end, report the images the driver refused. */
+static int v4l2_wait_frame(V4L2m2mContext *s, AVFrame *frame)
+{
+    int ret = ff_v4l2_context_dequeue_frame(&s->capture, frame, -1);
+
+    if (ret == AVERROR_EOF && s->refused) {
+        s->refused--;
+        return AVERROR_INVALIDDATA;
+    }
+
+    return ret;
+}
+
+/* Read the size, components and sampling factors of a JPEG image. */
+static int v4l2_mjpeg_read_sof(const AVPacket *pkt, uint8_t sof[15])
+{
+    const uint8_t *p, *end;
+
+    if (!pkt->data || pkt->size < 4 || pkt->data[0] != 0xff || pkt->data[1] != 0xd8)
+        return 0;
+
+    p = pkt->data + 2;
+    end = pkt->data + pkt->size;
+
+    while (p < end && *p == 0xff) {
+        uint8_t marker;
+        int len;
+
+        while (p < end && *p == 0xff)
+            p++;
+        if (p >= end)
+            break;
+        marker = *p++;
+        if ((marker >= 0xd0 && marker <= 0xd8) || marker == 0x01)
+            continue;
+        if (marker == 0x00 || marker == 0xd9 || marker == 0xda)
+            break;
+        if (end - p < 2)
+            break;
+        len = AV_RB16(p);
+        if (len < 2 || len > end - p)
+            break;
+        if (marker >= 0xc0 && marker <= 0xcf &&
+            marker != 0xc4 && marker != 0xc8 && marker != 0xcc) {
+            if (len < 8)
+                break;
+            memset(sof, 0, 15);
+            memcpy(sof, p + 2, FFMIN(len - 2, 15));
+            return 1;
+        }
+        p += len;
+    }
+
+    return 0;
+}
+
+static av_cold int v4l2_decode_init(AVCodecContext *avctx);
+
+/*
+ * JPEG images are independent, and each can have another size. The driver
+ * needs new buffers for that. Open a new context instead of replacing the
+ * buffers in this one: frames that are still in use keep the old one.
+ */
+static int v4l2_mjpeg_restart(AVCodecContext *avctx, const uint8_t sof[15])
+{
+    V4L2m2mPriv *priv = avctx->priv_data;
+    AVPacket pkt;
+    int ret;
+
+    av_packet_move_ref(&pkt, &priv->context->buf_pkt);
+    ff_v4l2_m2m_codec_end(priv);
+
+    /* only a hint for the buffer size: the driver refuses what it can't decode */
+    ff_set_dimensions(avctx, AV_RB16(sof + 3), AV_RB16(sof + 1));
+    ret = v4l2_decode_init(avctx);
+    if (ret < 0) {
+        av_packet_unref(&pkt);
+        ff_v4l2_m2m_codec_end(priv);
+        return ret;
+    }
+
+    av_packet_move_ref(&priv->context->buf_pkt, &pkt);
+    return 0;
+}
+
 static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
 {
     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
-    V4L2Context *const capture = &s->capture;
-    V4L2Context *const output = &s->output;
+    V4L2Context *capture;
+    V4L2Context *output;
     int ret;
+
+    /* a restart failed */
+    if (!s || s->fd < 0)
+        return AVERROR_EXTERNAL;
+
+    capture = &s->capture;
+    output = &s->output;
+
+    if (s->refused) {
+        s->refused--;
+        return AVERROR_INVALIDDATA;
+    }
 
     if (!s->buf_pkt.size) {
         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
@@ -147,6 +259,32 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                 return ff_v4l2_context_dequeue_frame(capture, frame, 0);
             else if (ret != AVERROR_EOF)
                 return ret;
+        }
+    }
+
+    if (avctx->codec_id == AV_CODEC_ID_MJPEG && s->buf_pkt.size) {
+        uint8_t sof[15];
+
+        if (v4l2_mjpeg_read_sof(&s->buf_pkt, sof) && memcmp(sof, s->jpeg_sof, sizeof(sof))) {
+            if (output->streamon) {
+                if (capture->streamon) {
+                    AVPacket stop = { 0 };
+
+                    /* hand out the images before this one first */
+                    if (!s->draining)
+                        ff_v4l2_context_enqueue_packet(output, &stop);
+                    ret = v4l2_wait_frame(s, frame);
+                    if (ret == AVERROR(EAGAIN) && capture->streamon)
+                        ret = v4l2_wait_frame(s, frame);
+                    if (ret != AVERROR_EOF && ret != AVERROR(EAGAIN))
+                        return ret;
+                }
+                ret = v4l2_mjpeg_restart(avctx, sof);
+                if (ret < 0)
+                    return ret;
+                return v4l2_receive_frame(avctx, frame);
+            }
+            memcpy(s->jpeg_sof, sof, sizeof(sof));
         }
     }
 
@@ -172,10 +310,24 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
     }
 
 dequeue:
-    return ff_v4l2_context_dequeue_frame(capture, frame, -1);
+    return v4l2_wait_frame(s, frame);
 fail:
     av_packet_unref(&s->buf_pkt);
     return ret;
+}
+
+/*
+ * ProRes carries 10-bit 4:2:2 or 12-bit 4:4:4 samples. Ask for a 16-bit
+ * capture format with the stream's chroma layout so no precision is lost; the
+ * demuxer's pixel format (or the first frame) tells the layout.
+ */
+static enum AVPixelFormat v4l2_prores_capture_format(enum AVPixelFormat stream_fmt)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(stream_fmt);
+
+    if (desc && !desc->log2_chroma_w && !desc->log2_chroma_h)
+        return AV_PIX_FMT_P416LE;
+    return AV_PIX_FMT_P216LE;
 }
 
 static av_cold int v4l2_decode_init(AVCodecContext *avctx)
@@ -204,6 +356,8 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
 
     capture->av_codec_id = AV_CODEC_ID_RAWVIDEO;
     capture->av_pix_fmt = avctx->pix_fmt;
+    if (avctx->codec_id == AV_CODEC_ID_PRORES)
+        capture->av_pix_fmt = v4l2_prores_capture_format(avctx->pix_fmt);
 
     s->avctx = avctx;
     ret = ff_v4l2_m2m_codec_init(priv);
@@ -266,3 +420,5 @@ M2MDEC(h263,  "H.263", AV_CODEC_ID_H263,       NULL);
 M2MDEC(vc1 ,  "VC1",   AV_CODEC_ID_VC1,        NULL);
 M2MDEC(vp8,   "VP8",   AV_CODEC_ID_VP8,        NULL);
 M2MDEC(vp9,   "VP9",   AV_CODEC_ID_VP9,        NULL);
+M2MDEC(mjpeg, "MJPEG", AV_CODEC_ID_MJPEG,      NULL);
+M2MDEC(prores, "ProRes", AV_CODEC_ID_PRORES,    NULL);

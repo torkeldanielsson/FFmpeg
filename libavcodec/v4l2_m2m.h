@@ -58,11 +58,17 @@ typedef struct V4L2m2mContext {
     int draining;
     AVPacket buf_pkt;
 
+    /* MJPEG decoding: images the driver refused, not reported to the caller yet */
+    int refused;
+
     /* Reference to a frame. Only used during encoding */
     AVFrame *frame;
 
     /* Reference to self; only valid while codec is active. */
     struct V4L2m2mContext *self_ref;
+
+    /* MJPEG decoding: frame header of the current stream, without its length */
+    uint8_t jpeg_sof[15];
 
     /* reference back to V4L2m2mPriv */
     void *priv;
