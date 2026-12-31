@@ -1470,6 +1470,9 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
             unwrap_prev_frame_num = (h->poc.frame_num - sps->ref_frame_count) - 1;
             if (unwrap_prev_frame_num < 0)
                 unwrap_prev_frame_num += max_frame_num;
+            else if (h->poc.prev_frame_num > h->poc.frame_num)
+                /* The frame that wrapped frame_num is among those skipped. */
+                h->poc.prev_frame_num_offset += max_frame_num;
 
             h->poc.prev_frame_num = unwrap_prev_frame_num;
         }
@@ -1547,7 +1550,11 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
         }
 
         h->poc.prev_frame_num++;
-        h->poc.prev_frame_num        %= 1 << sps->log2_max_frame_num;
+        if (h->poc.prev_frame_num >= 1 << sps->log2_max_frame_num) {
+            /* POC types 1 and 2 count the periods (8.2.1.2, 8.2.1.3). */
+            h->poc.prev_frame_num        %= 1 << sps->log2_max_frame_num;
+            h->poc.prev_frame_num_offset += 1 << sps->log2_max_frame_num;
+        }
         h->cur_pic_ptr->frame_num = h->poc.prev_frame_num;
         h->cur_pic_ptr->invalid_gap = !sps->gaps_in_frame_num_allowed_flag;
         ff_thread_report_progress(&h->cur_pic_ptr->tf, INT_MAX, 0);
